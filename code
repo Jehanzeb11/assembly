@@ -1,480 +1,681 @@
 org 100h
+
 jmp start
 
-; ==========================================
-; DATA
-; ==========================================
-game_title   db 13,10,'*** CAR RACING GAME ***',13,10,'$'
-instructions db 13,10,'Press ENTER to start',13,10
-             db 'Arrow Keys = Move',13,10
-             db 'ESC = Quit',13,10,'$'
+; ---------------- data ----------------
+; X = coloured block, . = background
+title_art db 'XXX..X...XX.X.XX..X..XX...XX..X..XXX'
+          db 'X.X.X.X.X...X.X.X.X.X....X...X.X.X.X'
+          db 'XXX.XXX.X...X.X..XX.X....X...XXX.XXX'
+          db 'XX..X.X.X...X.X..XX.X.X..X...X.X.XX.'
+          db 'X.X.X.X..XX.X.X...X.XXX...XX.X.X.X.X'
 
-score_text   db 'SCORE: $'
-over_text    db 'GAME OVER!$'
-restart_text db 'R = RESTART   ESC = QUIT$'
+over_art  db '.XX..X...X.X..XXX...X..X...X.XXX.XXX.X'
+          db 'X...X.X.X.X.X.X....X.X.X...X.X...X.X.X'
+          db 'X...XXX.X...X.XX...X.X..X.X..XX..XXX.X'
+          db 'X.X.X.X.X...X.X....X.X..X.X..X...XX...'
+          db 'XXX.X.X.X...X.XXX...X....X...XXX.X.X.X'
 
-player_lane  db 1
-player_row   db 20
-enemy_lane   db 0
-enemy_row    db 0
-score        db 0
+develop   db 'Developed by:'
+member1   db 'Jehanzeb Siddiqui - ID: 1097-2024'
+member2   db 'Aeliya Batool     - ID: 1204-2024'
+member3   db 'Nabeel Ansari     - ID: 1264-2024'
+semester  db 'Semester 5th, 2026'
+press     db 'Press ENTER to Start...'
+scoretext db 'Score: '
+pausetext db 'Paused'
+conttext  db 'Continue: Y/N'
 
-car_row      db 0
-car_col      db 0
-car_color    db 0
-temp_row     db 0
-temp_col     db 0
-temp_color   db 0
-digit1       db 0
-digit2       db 0 
-last_tick dw 0
+carRow        dw 20
+carCol        dw 37
+score         dw 0
+seed          dw 0
+obstacleTimer dw 1
+bonusTimer    dw 30
+quitflag      db 0
+lanes         dw 48, 72, 100
+bonuslanes    dw 50, 76, 102
+buffer1       dw 2000 dup(0)    ; the road without the player car
+buffer2       dw 80 dup(0)      ; row that wraps to the top
 
-; ==========================================
-; START SCREEN
-; ==========================================
+; ---------------- main program ----------------
 start:
-    push cs
-    pop ds
-
-    mov ax, 0003h
+    mov ax, 0003h           ; 80x25 text mode
     int 10h
+    mov ax, 1003h           ; bright backgrounds, no blinking
+    mov bx, 0
+    int 10h
+    mov ah, 1               ; hide cursor
+    mov cx, 2000h
+    int 10h
+    cld
 
-    mov ah, 09h
-    mov dx, offset game_title
-    int 21h
-    mov dx, offset instructions
-    int 21h
+    mov ah, 0               ; seed random numbers from the clock
+    int 1Ah
+    mov seed, dx
 
+    call intro_screen
 wait_enter:
-    mov ah, 00h
+    mov ah, 0
     int 16h
     cmp al, 13
     jne wait_enter
 
-; ==========================================
-; NEW GAME
-; ==========================================
-new_game:
-    mov ax, 0003h
-    int 10h           
-    mov ah, 00h
-int 1Ah
-mov last_tick, dx
+    call background
 
-    mov player_lane, 1
-    mov player_row, 20
-    mov enemy_lane, 0
-    mov enemy_row, 0
-    mov score, 0
+main_loop:
+    call check_keys
+    cmp quitflag, 1
+    je game_end
 
+    call move_road
+    call spawn_obstacle
+    call spawn_bonus
+    call check_hit
+    call show_frame
+    cmp quitflag, 1
+    je game_end
+
+    mov cx, 0001h           ; frame delay, change to adjust speed
+    mov dx, 4000h
+    mov ah, 86h
+    int 15h
+    jmp main_loop
+
+game_end:
+    mov cx, 000Fh           ; wait 1 second
+    mov dx, 4240h
+    mov ah, 86h
+    int 15h
+    call end_screen
+    mov ah, 0
+    int 16h
+    mov ax, 4C00h
+    int 21h
+
+; ---------------- keyboard ----------------
+check_keys:
+    mov ah, 1
+    int 16h
+    jz keys_done
+    mov ah, 0
+    int 16h
+    cmp al, 27
+    je key_pause
+    cmp ah, 4Bh             ; left arrow
+    je key_left
+    cmp ah, 4Dh             ; right arrow
+    je key_right
+    jmp check_keys
+key_left:
+    cmp carCol, 24
+    jle check_keys
+    sub carCol, 2
+    jmp check_keys
+key_right:
+    cmp carCol, 50
+    jge check_keys
+    add carCol, 2
+    jmp check_keys
+key_pause:
+    call pause_menu
+keys_done:
+    ret
+
+; ---------------- helpers ----------------
+; dh = row, dl = column, result in di
+set_di:
+    mov al, dh
+    mov ah, 80
+    mul ah
+    mov dh, 0
+    add ax, dx
+    shl ax, 1
+    mov di, ax
+    ret
+
+; si = text, cx = length, ah = colour, es:di = position
+print_text:
+    lodsb
+    stosw
+    loop print_text
+    ret
+
+; si = picture, bx = block, dx = background, bp = width
+draw_art:
+    mov cx, 5
+art_row:
+    push cx
+    push di
+    mov cx, bp
+art_cell:
+    lodsb
+    cmp al, 'X'
+    je art_on
+    mov ax, dx
+    jmp art_put
+art_on:
+    mov ax, bx
+art_put:
+    stosw
+    loop art_cell
+    pop di
+    add di, 160
+    pop cx
+    loop art_row
+    ret
+
+; ---------------- intro screen ----------------
+intro_screen:
     mov ax, 0B800h
     mov es, ax
-    cld
-
-    call draw_road          ; static background, drawn ONCE
-    call draw_cars
-    call draw_score
-
-; ==========================================
-; MAIN GAME LOOP  (only moving things are redrawn)
-; ==========================================
-
-game_loop:
-    call erase_cars
-
-    call keyboard_input
-
-    call collision
-    cmp al, 1
-    je game_over
-
-    call move_enemy
-
-    call collision
-    cmp al, 1
-    je game_over
-
-    call draw_cars
-    call draw_score
-
-    jmp game_loop
-
-; ==========================================
-; DRAW ROAD (once)
-; ==========================================
-draw_road:
-    xor di, di
-    mov bp, 25
-road_loop:
-    mov ax, 2F20h           ; grass
-    mov cx, 30
+    mov di, 0
+    mov ax, 1120h
+    mov cx, 1360            ; top 17 rows
     rep stosw
+    mov ax, 7F20h
+    mov cx, 640             ; bottom 8 rows
+    rep stosw
+
+    mov ax, 0F2Ah           ; border of stars
+    mov di, 0
+    mov cx, 80
+    rep stosw
+    mov di, 1120
+    mov cx, 80
+    rep stosw
+    mov di, 160
+    mov cx, 6
+star_sides:
+    mov es:[di], ax
+    mov es:[di+158], ax
+    add di, 160
+    loop star_sides
+
+    mov dh, 2
+    mov dl, 20
+    call set_di
+    mov si, offset title_art
+    mov bx, 33DBh
+    mov dx, 1120h
+    mov bp, 36
+    call draw_art
+
+    mov dh, 9
+    mov dl, 32
+    call set_di
+    mov si, offset develop
+    mov cx, 13
+    mov ah, 07h
+    call print_text
+
+    mov dh, 11
+    mov dl, 23
+    call set_di
+    mov si, offset member1
+    mov cx, 33
+    mov ah, 0Ch
+    call print_text
+
+    mov dh, 12
+    mov dl, 23
+    call set_di
+    mov si, offset member2
+    mov cx, 33
+    mov ah, 0Ch
+    call print_text
+
+    mov dh, 13
+    mov dl, 23
+    call set_di
+    mov si, offset member3
+    mov cx, 33
+    mov ah, 0Ch
+    call print_text
+
+    mov dh, 15
+    mov dl, 31
+    call set_di
+    mov si, offset semester
+    mov cx, 18
+    mov ah, 0Ch
+    call print_text
+
+    mov dh, 20
+    mov dl, 28
+    call set_di
+    mov si, offset press
+    mov cx, 23
+    mov ah, 0Fh
+    call print_text
+    ret
+
+; ---------------- background ----------------
+clrscr:
+    mov ax, 0B800h
+    mov es, ax
+    mov di, 0
+    mov ax, 0020h
+    mov cx, 2000
+    rep stosw
+    ret
+
+background:
+    call clrscr
     mov ax, 0720h           ; road
+    mov di, 0
+    mov cx, 2000
+    rep stosw
+
+    mov di, 0               ; grass and borders
+    mov cx, 25
+land_row:
+    push cx
+    push di
+    mov ax, 0ADBh
     mov cx, 20
     rep stosw
-    mov ax, 2F20h           ; grass
-    mov cx, 30
+    mov ax, 1720h
+    stosw
+    add di, 78
+    stosw
+    mov ax, 0ADBh
+    mov cx, 19
     rep stosw
-    dec bp
-    jnz road_loop
+    pop di
+    add di, 160
+    pop cx
+    loop land_row
 
-    mov temp_row, 0
-line_loop:
-    mov dh, temp_row
-    mov dl, 30
-    mov al, '|'
-    mov ah, 0Fh
-    call put_char
-    mov dl, 49
-    call put_char
+    mov di, 228             ; lane lines
+    mov ax, 7F7Ch
+    mov cx, 12
+lane_lines:
+    mov es:[di], ax
+    mov es:[di+24], ax
+    add di, 320
+    loop lane_lines
 
-    test temp_row, 1
-    jnz next_line
-    mov dl, 37
-    mov al, '|'
-    mov ah, 07h
-    call put_char
-    mov dl, 43
-    call put_char
-next_line:
-    inc temp_row
-    cmp temp_row, 25
-    jb line_loop
-    ret
-
-; ==========================================
-; DRAW / ERASE CARS
-; ==========================================
-draw_cars:
-    mov al, enemy_lane
-    call get_lane
-    mov dh, enemy_row
-    mov ah, 0Ch             ; red enemy
-    call draw_car
-
-    mov al, player_lane
-    call get_lane
-    mov dh, player_row
-    mov ah, 0Ah             ; green player
-    call draw_car
-    ret
-
-erase_cars:
-    mov al, enemy_lane
-    call get_lane
-    mov dh, enemy_row
-    call erase_car
-
-    mov al, player_lane
-    call get_lane
-    mov dh, player_row
-    call erase_car
-    ret
-
-; AL = lane -> DL = centre column
-get_lane:
-    cmp al, 0
-    je lane_left
-    cmp al, 1
-    je lane_middle
-    mov dl, 46
-    ret
-lane_left:
-    mov dl, 34
-    ret
-lane_middle:
-    mov dl, 40
-    ret
-
-; DH = top row, DL = centre column, AH = colour
-draw_car:
-    mov car_row, dh
-    mov car_col, dl
-    mov car_color, ah
-
-    mov dh, car_row
-    mov dl, car_col
-    dec dl
-    mov al, '['
-    mov ah, car_color
-    call put_char
-    inc dl
-    mov al, 'A'
-    call put_char
-    inc dl
-    mov al, ']'
-    call put_char
-
-    inc dh
-    mov dl, car_col
-    dec dl
-    mov al, '['
-    call put_char
-    inc dl
-    mov al, '='
-    call put_char
-    inc dl
-    mov al, ']'
-    call put_char
-    ret
-
-; DH = top row, DL = centre column
-erase_car:
-    mov car_row, dh
-    mov car_col, dl
-    mov cx, 2
-    mov dh, car_row
-erase_loop:
-    mov dl, car_col
-    dec dl
-    mov al, ' '
-    mov ah, 07h
-    call put_char
-    inc dl
-    call put_char
-    inc dl
-    call put_char
-    inc dh
-    loop erase_loop
-    ret
-
-; ==========================================
-; SCORE
-; ==========================================
-draw_score:
-    mov dh, 0
-    mov dl, 2
-    mov si, offset score_text
-    mov ah, 0Eh
-    call print_string
-
-    mov al, score
-    aam                     ; AH = tens, AL = ones
-    mov digit2, al
-    mov digit1, ah
-
-    mov al, digit1
-    add al, '0'
-    mov ah, 0Eh
-    mov dh, 0
-    mov dl, 9
-    call put_char
-
-    mov al, digit2
-    add al, '0'
-    mov ah, 0Eh
-    mov dh, 0
+    mov dh, 4
     mov dl, 10
-    call put_char
+    call draw_tree
+    mov dh, 10
+    mov dl, 7
+    call draw_tree
+    mov dh, 18
+    mov dl, 14
+    call draw_tree
+    mov dh, 8
+    mov dl, 70
+    call draw_tree
+    mov dh, 16
+    mov dl, 75
+    call draw_tree
+    mov dh, 2
+    mov dl, 74
+    call draw_tree
+
+    push ds                 ; save the screen into buffer1
+    push es
+    mov ax, cs
+    mov es, ax
+    mov ax, 0B800h
+    mov ds, ax
+    mov si, 0
+    mov di, offset buffer1
+    mov cx, 2000
+    rep movsw
+    pop es
+    pop ds
     ret
 
-; ==========================================
-; PUT CHAR: AL=char AH=colour DH=row DL=col  (keeps DX, CX)
-; ==========================================
-put_char:
-    push ax
-    mov al, dh
-    mov bl, 160
-    mul bl                  ; AX = row * 160
-    xor bx, bx
-    mov bl, dl
-    shl bx, 1
-    add ax, bx
-    mov di, ax
-    pop ax
+draw_tree:
+    call set_di
+    mov ax, 2A5Eh           ; '^' on green
+    mov es:[di], ax
+    add di, 158
+    mov cx, 3
+    rep stosw
+    add di, 152
+    mov cx, 5
+    rep stosw
+    add di, 154
+    mov ax, 2A7Ch           ; trunk
     mov es:[di], ax
     ret
 
-; SI = string, DH/DL = position, AH = colour
-print_string:
-    mov temp_row, dh
-    mov temp_col, dl
-    mov temp_color, ah
-print_loop:
-    lodsb
-    cmp al, '$'
-    je print_done
-    mov dh, temp_row
-    mov dl, temp_col
-    mov ah, temp_color
-    call put_char
-    inc temp_col
-    jmp print_loop
-print_done:
+; ---------------- scrolling ----------------
+move_road:
+    push ds
+    pop es
+
+    mov si, offset buffer1  ; save the last row
+    add si, 3840
+    mov di, offset buffer2
+    mov cx, 80
+    rep movsw
+
+    mov si, offset buffer1  ; move everything down one row
+    add si, 3838
+    mov di, offset buffer1
+    add di, 3998
+    mov cx, 1920
+    std
+    rep movsw
+    cld
+
+    mov di, offset buffer2  ; remove cars and bonus from the wrapped row
+    add di, 42
+    mov ax, 0720h
+    mov cx, 12
+    rep stosw               ; columns 21-32
+    add di, 4               ; keep lane line
+    mov cx, 10
+    rep stosw               ; columns 35-44
+    add di, 4               ; keep lane line
+    mov cx, 12
+    rep stosw               ; columns 47-58
+    mov di, offset buffer2
+    mov word ptr [di+40], 1020h
+    mov word ptr [di+120], 1020h
+
+    mov si, offset buffer2  ; put it on top
+    mov di, offset buffer1
+    mov cx, 80
+    rep movsw
     ret
 
-; ==========================================
-; KEYBOARD (reads every waiting key)
-; ==========================================
-
-keyboard_input:
-
-    mov ah, 01h
-    int 16h
-    jz key_done
-
-    mov ah, 00h
-    int 16h
-
-    cmp al, 27
-    je exit_game
-
-    cmp ah, 4Bh
-    je left_move
-
-    cmp ah, 4Dh
-    je right_move
-
-    cmp ah, 48h
-    je up_move
-
-    cmp ah, 50h
-    je down_move
-
+; ---------------- random lane ----------------
+; returns bx = 0, 2 or 4
+random_lane:
+    mov ax, seed
+    mov dx, 25173
+    mul dx
+    add ax, 13849
+    mov seed, ax
+    mov al, ah
+    mov ah, 0
+    mov bl, 3
+    div bl
+    mov bl, ah
+    mov bh, 0
+    shl bx, 1
     ret
 
-left_move:
-    cmp player_lane, 0
-    je key_done
-    dec player_lane
-    ret
+; ---------------- obstacle car ----------------
+spawn_obstacle:
+    dec obstacleTimer
+    jnz no_obstacle
+    mov obstacleTimer, 20
 
-right_move:
-    cmp player_lane, 2
-    je key_done
-    inc player_lane
-    ret
+    call random_lane
+    push ds
+    pop es
+    mov di, offset buffer1
+    add di, lanes[bx]
+    mov si, di
 
-up_move:
-    cmp player_row, 2
-    jbe key_done
-    dec player_row
-    ret
-
-down_move:
-    cmp player_row, 21
-    jae key_done
-    inc player_row
-    ret
-
-key_done:
-    ret
-
-
-; ==========================================
-; ENEMY
-; ==========================================
-
-move_enemy:
-    push ax
-
-    mov ah, 00h
-    int 1Ah
-
-    cmp dx, last_tick
-    je enemy_done
-
-    mov last_tick, dx
-
-    inc enemy_row
-
-    cmp enemy_row, 23
-    jb enemy_done
-
-    ; Enemy passed the screen
-    mov enemy_row, 0
-
-    ; Increase score
-    cmp score, 99
-    jae change_lane
-    inc score
-
-change_lane:
-    inc enemy_lane
-    cmp enemy_lane, 3
-    jb enemy_done
-
-    mov enemy_lane, 0
-
-enemy_done:
-    pop ax
-    ret
-
-
-; ==========================================
-; COLLISION: AL = 1 if hit
-; ==========================================
-collision:
-    mov bl, enemy_lane
-    cmp bl, player_lane
-    jne no_hit
-
-    mov bl, enemy_row
-    inc bl                  ; enemy bottom row
-    mov bh, player_row
-    inc bh                  ; player bottom row
-
-    mov al, enemy_row
-    cmp al, bh
-    ja no_hit
-
-    mov al, bl
-    cmp al, player_row
-    jb no_hit
-
-    mov al, 1
-    ret
-no_hit:
-    mov al, 0
-    ret
-
-; ==========================================
-; DELAY  (make bigger if too fast, smaller if too slow)
-; ==========================================
-game_delay:
+    mov ax, 1020h           ; blue body, 7 x 5
+    mov cx, 5
+enemy_row:
     push cx
-
-    mov cx, 200
-
-delay_inner:
-    loop delay_inner
-
+    push di
+    mov cx, 7
+    rep stosw
+    pop di
+    add di, 160
     pop cx
+    loop enemy_row
+
+    mov di, si              ; bumper
+    add di, 482
+    mov ax, 1F5Fh
+    mov cx, 5
+    rep stosw
+
+    mov ax, 4020h           ; red lights
+    mov [si+2], ax
+    mov [si+10], ax
+
+    mov ax, 707Ch           ; wheels
+    mov [si+158], ax
+    mov [si+478], ax
+    mov [si+174], ax
+    mov [si+494], ax
+no_obstacle:
     ret
-; ==========================================
-; GAME OVER
-; ==========================================
-game_over:
-    call draw_cars
-    call draw_score
 
-    mov si, offset over_text
-    mov dh, 10
-    mov dl, 35
-    mov ah, 0Ch
-    call print_string
+; ---------------- bonus ----------------
+spawn_bonus:
+    dec bonusTimer
+    jnz no_bonus
+    mov bonusTimer, 15
 
-    mov si, offset restart_text
-    mov dh, 12
-    mov dl, 26
-    mov ah, 0Fh
-    call print_string
+    call random_lane
+    mov si, offset buffer1
+    add si, bonuslanes[bx]
 
-game_over_wait:
-    mov ah, 00h
+    mov ax, 0EF20h
+    mov cx, 3
+bonus_box:
+    mov [si], ax
+    mov [si+2], ax
+    mov [si+4], ax
+    mov [si+6], ax
+    add si, 160
+    loop bonus_box
+
+    mov ax, 0EF24h          ; '$$' in the middle row
+    mov [si-318], ax
+    mov [si-316], ax
+no_bonus:
+    ret
+
+; ---------------- collision ----------------
+check_hit:
+    mov ax, carRow
+    mov bl, 160
+    mul bl
+    mov si, ax
+    mov ax, carCol
+    dec ax
+    shl ax, 1
+    add si, ax
+    add si, offset buffer1
+
+    mov dl, 0               ; bonus touched?
+    mov cx, 5
+hit_row:
+    push cx
+    push si
+    mov cx, 9               ; car plus wheels
+hit_cell:
+    mov ax, [si]
+    cmp ah, 10h
+    jne not_car
+    mov quitflag, 1
+not_car:
+    cmp ah, 0EFh
+    jne not_bonus
+    mov dl, 1
+not_bonus:
+    add si, 2
+    loop hit_cell
+    pop si
+    add si, 160
+    pop cx
+    loop hit_row
+
+    cmp dl, 1
+    jne hit_done
+    add score, 5
+
+    mov si, offset buffer1  ; remove the collected bonus
+    add si, 2880            ; from row 18 down
+    mov cx, 560
+remove_bonus:
+    mov ax, [si]
+    cmp ah, 0EFh
+    jne keep_cell
+    mov word ptr [si], 0720h
+keep_cell:
+    add si, 2
+    loop remove_bonus
+hit_done:
+    ret
+
+; ---------------- drawing a frame ----------------
+show_frame:
+    mov ax, 0B800h
+    mov es, ax
+    mov si, offset buffer1
+    mov di, 0
+    mov cx, 2000
+    rep movsw
+    call draw_car
+    call print_score
+    ret
+
+draw_car:
+    mov ax, carRow
+    mov dh, al
+    mov ax, carCol
+    mov dl, al
+    call set_di
+    mov si, di
+
+    mov ax, 4020h           ; red body, 7 x 5
+    mov cx, 5
+car_row:
+    push cx
+    push di
+    mov cx, 7
+    rep stosw
+    pop di
+    add di, 160
+    pop cx
+    loop car_row
+
+    mov ax, 707Ch           ; tyres
+    mov es:[si+158], ax
+    mov es:[si+478], ax
+    mov es:[si+174], ax
+    mov es:[si+494], ax
+
+    mov ax, 332Eh           ; headlights
+    mov es:[si+2], ax
+    mov es:[si+10], ax
+
+    mov ax, 3320h           ; windows
+    mov di, si
+    add di, 322
+    mov cx, 5
+    rep stosw
+    mov di, si
+    add di, 482
+    mov cx, 5
+    rep stosw
+
+    mov ax, 4F5Fh           ; back bumper
+    mov di, si
+    add di, 642
+    mov cx, 5
+    rep stosw
+    ret
+
+; ---------------- score ----------------
+print_score:
+    mov di, 0
+    mov si, offset scoretext
+    mov cx, 6
+    mov ah, 07h
+    call print_text
+    mov di, 14
+    call print_number
+    ret
+
+; prints score at es:di
+print_number:
+    mov ax, score
+    mov bx, 10
+    mov cx, 0
+next_digit:
+    mov dx, 0
+    div bx
+    add dl, '0'
+    push dx
+    inc cx
+    cmp ax, 0
+    jne next_digit
+put_digit:
+    pop ax
+    mov ah, 07h
+    stosw
+    loop put_digit
+    ret
+
+; ---------------- pause ----------------
+pause_menu:
+    mov ax, 0B800h
+    mov es, ax
+    mov di, 1490
+    mov ax, 1120h
+    mov cx, 5
+pause_row:
+    push cx
+    push di
+    mov cx, 30
+    rep stosw
+    pop di
+    add di, 160
+    pop cx
+    loop pause_row
+
+    mov di, 1674            ; row 10, column 37
+    mov si, offset pausetext
+    mov cx, 6
+    mov ah, 1Fh
+    call print_text
+    mov di, 1988            ; row 12, column 34
+    mov si, offset conttext
+    mov cx, 13
+    call print_text
+
+wait_yn:
+    mov ah, 0
     int 16h
-    cmp al, 'r'
-    je new_game
-    cmp al, 'R'
-    je new_game
-    cmp al, 27
-    je exit_game
-    jmp game_over_wait
+    cmp al, 'y'
+    je resume
+    cmp al, 'Y'
+    je resume
+    cmp al, 'n'
+    je stop_game
+    cmp al, 'N'
+    je stop_game
+    jmp wait_yn
+stop_game:
+    mov quitflag, 1
+resume:
+    ret
 
-exit_game:
-    mov ax, 0003h
-    int 10h
-    mov ah, 4Ch
-    int 21h
+; ---------------- game over ----------------
+end_screen:
+    call clrscr
+    mov dh, 8
+    mov dl, 20
+    call set_di
+    mov si, offset over_art
+    mov bx, 77DBh
+    mov dx, 0020h
+    mov bp, 38
+    call draw_art
 
-end
+    mov dh, 16
+    mov dl, 35
+    call set_di
+    mov si, offset scoretext
+    mov cx, 7
+    mov ah, 03h
+    call print_text
+    call print_number
+    ret
